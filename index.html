@@ -308,8 +308,9 @@ html[data-theme="festif"] .ba{box-shadow:0 20px 50px -12px rgba(6,58,158,.45),0 
     <section class="pane on" data-pane="cut" style="padding:0">
       <label class="t" style="margin-top:0">Méthode de détourage</label>
       <div class="row" id="methods">
-        <button class="chip on" data-m="ai"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> Précis (IA)</button>
-        <button class="chip" data-m="fast"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg> Rapide (fond uni)</button>
+        <button class="chip on" data-m="auto"><svg class="ic" aria-hidden="true"><use href="#i-wand"/></svg> Précis (auto)</button>
+        <button class="chip" data-m="fast"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg> Fond uni</button>
+        <button class="chip" data-m="ai"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> IA (gros téléchargement)</button>
       </div>
       <p class="info" id="methodInfo" style="margin:8px 0 10px"></p>
       <button class="btn block" id="rmBtn"><svg class="ic" aria-hidden="true"><use href="#i-wand"/></svg> Retirer le fond</button>
@@ -552,8 +553,9 @@ html[data-theme="festif"] .ba{box-shadow:0 20px 50px -12px rgba(6,58,158,.45),0 
     <select id="bStyle"></select>
     <label class="t">Détourage</label>
     <div class="row" id="bMethods">
-      <button class="chip on" data-m="ai"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> Précis (IA)</button>
-      <button class="chip" data-m="fast"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg> Rapide (fond uni)</button>
+      <button class="chip on" data-m="auto"><svg class="ic" aria-hidden="true"><use href="#i-wand"/></svg> Précis (auto)</button>
+      <button class="chip" data-m="fast"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg> Fond uni</button>
+      <button class="chip" data-m="ai"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> IA (gros téléchargement)</button>
     </div>
     <button class="btn block" id="bGo" style="margin-top:14px" disabled><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> Traiter les photos</button>
     <div id="bProg" class="prog hide"><div id="bBar"></div></div>
@@ -1278,12 +1280,219 @@ function fastMask(tolMul, depth){
   return a2;
 }
 
+/* ---- Détourage précis sans téléchargement : coupe de graphe (type GrabCut) + affinage des bords ---- */
+function grabMask(data, W, H){
+  const N0 = W*H, sc = Math.min(1, 240 / Math.max(W, H));
+  const w = Math.max(16, Math.round(W*sc)), h = Math.max(16, Math.round(H*sc)), N = w*h;
+  // 1. réduction (moyenne par blocs)
+  const C = new Float32Array(N*3), cnt = new Float32Array(N);
+  for(let y=0;y<H;y++){
+    const sy = Math.min(h-1, (y*h/H)|0);
+    for(let x=0;x<W;x++){
+      const sx = Math.min(w-1, (x*w/W)|0), q = sy*w + sx, i = (y*W + x)*4;
+      C[q*3] += data[i]; C[q*3+1] += data[i+1]; C[q*3+2] += data[i+2]; cnt[q]++;
+    }
+  }
+  for(let q=0;q<N;q++){ const k = cnt[q] || 1; C[q*3] /= k; C[q*3+1] /= k; C[q*3+2] /= k; }
+  // 2. zones sûres : cadre = fond, petit centre = objet
+  const ring = Math.max(2, Math.round(Math.min(w, h) * .03)), samp = Math.max(ring+2, Math.round(Math.min(w, h) * .09));
+  const hard = new Uint8Array(N);   // 1 = fond sûr, 2 = objet sûr
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    if(x < ring || y < ring || x >= w-ring || y >= h-ring) hard[y*w+x] = 1;
+  }
+  const cx = w/2, cy = h/2, rx = w*.13, ry = h*.13;
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    const dx = (x-cx)/rx, dy = (y-cy)/ry; if(dx*dx + dy*dy <= 1) hard[y*w+x] = 2;
+  }
+  // 3. modèles de couleur (k-moyennes, 5 composantes)
+  function fit(idx){
+    const K = 5, n = idx.length, step = Math.max(1, Math.floor(n / 3000)), pts = [];
+    for(let i=0;i<n;i+=step) pts.push(idx[i]);
+    const m = pts.length; if(m < K) return null;
+    const mu = []; for(let k=0;k<K;k++){ const p = pts[Math.floor((k + .5) * m / K)]; mu.push([C[p*3], C[p*3+1], C[p*3+2]]); }
+    const as = new Int32Array(m);
+    for(let it=0; it<8; it++){
+      const sum = mu.map(() => [0,0,0,0]);
+      for(let i=0;i<m;i++){
+        const p = pts[i]; let b = 0, bd = 1e18;
+        for(let k=0;k<K;k++){ const a = C[p*3]-mu[k][0], b2 = C[p*3+1]-mu[k][1], c = C[p*3+2]-mu[k][2], d = a*a+b2*b2+c*c; if(d < bd){ bd = d; b = k; } }
+        as[i] = b; const s = sum[b]; s[0] += C[p*3]; s[1] += C[p*3+1]; s[2] += C[p*3+2]; s[3]++;
+      }
+      for(let k=0;k<K;k++) if(sum[k][3]) mu[k] = [sum[k][0]/sum[k][3], sum[k][1]/sum[k][3], sum[k][2]/sum[k][3]];
+    }
+    const vr = mu.map(() => [0,0]);
+    for(let i=0;i<m;i++){ const p = pts[i], k = as[i], a = C[p*3]-mu[k][0], b = C[p*3+1]-mu[k][1], c = C[p*3+2]-mu[k][2]; vr[k][0] += a*a+b*b+c*c; vr[k][1]++; }
+    const comps = [];
+    for(let k=0;k<K;k++) if(vr[k][1] > 0) comps.push({ mu:mu[k], s2:Math.max(90, vr[k][0] / (3*vr[k][1])), w:vr[k][1] / m });
+    return comps;
+  }
+  function cost(comps, p){
+    let mx = -1e18; const t = [];
+    for(const c of comps){
+      const a = C[p*3]-c.mu[0], b = C[p*3+1]-c.mu[1], d = C[p*3+2]-c.mu[2];
+      const v = Math.log(c.w) - 1.5*Math.log(c.s2) - (a*a+b*b+d*d) / (2*c.s2); t.push(v); if(v > mx) mx = v;
+    }
+    let s = 0; for(const v of t) s += Math.exp(v - mx);
+    return -(mx + Math.log(s));
+  }
+  // 4. poids entre voisins (les contours de l'image coûtent peu à couper)
+  let sd = 0, nd = 0;
+  for(let y=0;y<h;y++) for(let x=0;x<w-1;x++){ const p = y*w+x, a = C[p*3]-C[p*3+3], b = C[p*3+1]-C[p*3+4], c = C[p*3+2]-C[p*3+5]; sd += a*a+b*b+c*c; nd++; }
+  const beta = 1 / (2 * Math.max(30, sd / Math.max(1, nd))), GAM = 45;
+  const wR = new Float32Array(N), wD = new Float32Array(N);
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    const p = y*w+x;
+    if(x < w-1){ const a = C[p*3]-C[p*3+3], b = C[p*3+1]-C[p*3+4], c = C[p*3+2]-C[p*3+5]; wR[p] = GAM * Math.exp(-beta*(a*a+b*b+c*c)); }
+    if(y < h-1){ const q = p+w, a = C[p*3]-C[q*3], b = C[p*3+1]-C[q*3+1], c = C[p*3+2]-C[q*3+2]; wD[p] = GAM * Math.exp(-beta*(a*a+b*b+c*c)); }
+  }
+  // 5. coupe minimale (Dinic) sur la grille
+  const E2 = 2*(2*N + N), head = new Int32Array(N+2).fill(-1), nxt = new Int32Array(E2), to = new Int32Array(E2), cap = new Float32Array(E2);
+  let ne = 0; const S = N, T = N+1;
+  const add = (u, v, c1, c2) => { to[ne] = v; cap[ne] = c1; nxt[ne] = head[u]; head[u] = ne++; to[ne] = u; cap[ne] = c2; nxt[ne] = head[v]; head[v] = ne++; };
+  const BIG = 1e6;
+  function solve(fgM, bgM){
+    ne = 0; head.fill(-1);
+    for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+      const p = y*w+x;
+      if(x < w-1) add(p, p+1, wR[p], wR[p]);
+      if(y < h-1) add(p, p+w, wD[p], wD[p]);
+      let t;
+      if(hard[p] === 1) t = -BIG; else if(hard[p] === 2) t = BIG;
+      else { const dx = (x-cx)/(w*.42), dy = (y-cy)/(h*.42); t = cost(bgM, p) - cost(fgM, p) + 3*Math.exp(-(dx*dx+dy*dy)) - 1.2; }   // >0 : plutôt objet
+      if(t > 0) add(S, p, t, 0); else if(t < 0) add(p, T, -t, 0);
+    }
+    const level = new Int32Array(N+2), it = new Int32Array(N+2), q = new Int32Array(N+2);
+    const bfs = () => {
+      level.fill(-1); level[S] = 0; let qh = 0, qt = 0; q[qt++] = S;
+      while(qh < qt){ const u = q[qh++]; for(let e = head[u]; e !== -1; e = nxt[e]){ const v = to[e]; if(cap[e] > 1e-5 && level[v] < 0){ level[v] = level[u]+1; q[qt++] = v; } } }
+      return level[T] >= 0;
+    };
+    const path = new Int32Array(N+2);
+    const aug = () => {
+      let pl = 0, u = S;
+      for(;;){
+        if(u === T){
+          let f = 1e18; for(let i=0;i<pl;i++) if(cap[path[i]] < f) f = cap[path[i]];
+          for(let i=0;i<pl;i++){ cap[path[i]] -= f; cap[path[i]^1] += f; }
+          return f;
+        }
+        let adv = false;
+        for(; it[u] !== -1; it[u] = nxt[it[u]]){ const e = it[u], v = to[e]; if(cap[e] > 1e-5 && level[v] === level[u]+1){ path[pl++] = e; u = v; adv = true; break; } }
+        if(!adv){ if(u === S) return 0; level[u] = -1; const e = path[--pl]; u = to[e^1]; it[u] = nxt[it[u]]; }
+      }
+    };
+    while(bfs()){ it.set(head.subarray(0, N+2)); while(aug() > 0); }
+    // côté « objet » = atteignable depuis la source dans le graphe résiduel
+    const seen = new Uint8Array(N+2); let qh = 0, qt = 0; q[qt++] = S; seen[S] = 1;
+    while(qh < qt){ const u = q[qh++]; for(let e = head[u]; e !== -1; e = nxt[e]){ const v = to[e]; if(cap[e] > 1e-5 && !seen[v]){ seen[v] = 1; q[qt++] = v; } } }
+    const lab = new Uint8Array(N); for(let p=0;p<N;p++) lab[p] = seen[p];
+    return lab;
+  }
+  function keepSeed(l){
+    const cc = new Int32Array(N).fill(-1), st2 = new Int32Array(N), keep = new Uint8Array(N); let id = 0;
+    for(let s0=0;s0<N;s0++){
+      if(!l[s0] || cc[s0] >= 0) continue;
+      let sp = 0, seedHit = 0; const mem = []; cc[s0] = id; st2[sp++] = s0;
+      while(sp){ const p = st2[--sp]; mem.push(p); if(hard[p] === 2) seedHit++; const x = p % w;
+        if(x > 0 && l[p-1] && cc[p-1] < 0){ cc[p-1] = id; st2[sp++] = p-1; }
+        if(x < w-1 && l[p+1] && cc[p+1] < 0){ cc[p+1] = id; st2[sp++] = p+1; }
+        if(p >= w && l[p-w] && cc[p-w] < 0){ cc[p-w] = id; st2[sp++] = p-w; }
+        if(p < N-w && l[p+w] && cc[p+w] < 0){ cc[p+w] = id; st2[sp++] = p+w; } }
+      if(seedHit > 0) for(const p of mem) keep[p] = 1;
+      id++;
+    }
+    return keep;
+  }
+  // 6. itérations : on réapprend les couleurs de l'objet et du fond à partir du résultat
+  let fgIdx = [], bgIdx = [];
+  for(let p=0;p<N;p++){ if(hard[p] === 2) fgIdx.push(p); else if(hard[p] === 1) bgIdx.push(p); }
+  // départ : fond = cadre élargi, objet = centre
+  let lab = null;
+  for(let iter=0; iter<3; iter++){
+    const fgM = fit(fgIdx), bgM = fit(bgIdx);
+    if(!fgM || !bgM) return null;
+    lab = keepSeed(solve(fgM, bgM));
+    fgIdx = []; bgIdx = [];
+    for(let p=0;p<N;p++){ if(hard[p] === 2 || (lab[p] && hard[p] !== 1)) fgIdx.push(p); else bgIdx.push(p); }
+    if(fgIdx.length < 30) return null;
+  }
+  // 7. nettoyage : on garde l'objet principal, on bouche les petits trous
+  const comp = new Int32Array(N).fill(-1), sizes = [], stack = new Int32Array(N);
+  for(let s0=0;s0<N;s0++){
+    if(!lab[s0] || comp[s0] >= 0) continue;
+    let sp = 0, n = 0; const id = sizes.length; comp[s0] = id; stack[sp++] = s0;
+    while(sp){ const p = stack[--sp]; n++; const x = p % w;
+      if(x > 0 && lab[p-1] && comp[p-1] < 0){ comp[p-1] = id; stack[sp++] = p-1; }
+      if(x < w-1 && lab[p+1] && comp[p+1] < 0){ comp[p+1] = id; stack[sp++] = p+1; }
+      if(p >= w && lab[p-w] && comp[p-w] < 0){ comp[p-w] = id; stack[sp++] = p-w; }
+      if(p < N-w && lab[p+w] && comp[p+w] < 0){ comp[p+w] = id; stack[sp++] = p+w; } }
+    sizes.push(n);
+  }
+  if(!sizes.length) return null;
+  let big = 0; for(let i=1;i<sizes.length;i++) if(sizes[i] > sizes[big]) big = i;
+  const fin = new Uint8Array(N); for(let p=0;p<N;p++) fin[p] = comp[p] >= 0 && sizes[comp[p]] >= sizes[big] * .2 ? 1 : 0;
+  { // trous de fond enfermés, petits : on les rebouche
+    const vis = new Uint8Array(N), lim = N * .004;
+    for(let s0=0;s0<N;s0++){
+      if(fin[s0] || vis[s0]) continue;
+      let sp = 0, n = 0, touch = false; const cc = []; vis[s0] = 1; stack[sp++] = s0;
+      while(sp){ const p = stack[--sp]; n++; cc.push(p); const x = p % w, y = (p / w)|0; if(x === 0 || y === 0 || x === w-1 || y === h-1) touch = true;
+        if(x > 0 && !fin[p-1] && !vis[p-1]){ vis[p-1] = 1; stack[sp++] = p-1; }
+        if(x < w-1 && !fin[p+1] && !vis[p+1]){ vis[p+1] = 1; stack[sp++] = p+1; }
+        if(p >= w && !fin[p-w] && !vis[p-w]){ vis[p-w] = 1; stack[sp++] = p-w; }
+        if(p < N-w && !fin[p+w] && !vis[p+w]){ vis[p+w] = 1; stack[sp++] = p+w; } }
+      if(!touch && n < lim) for(const p of cc) fin[p] = 1;
+    }
+  }
+  let fgN = 0; for(let p=0;p<N;p++) fgN += fin[p];
+  if(fgN < N*.01 || fgN > N*.92) return null;
+  // 8. retour à la taille réelle + affinage des bords (filtre guidé sur l'image d'origine)
+  const up = new Float32Array(N0);
+  for(let y=0;y<H;y++){
+    const fy = Math.min(h-1.001, Math.max(0, (y+.5)*h/H - .5)), y0 = fy|0, ty = fy - y0;
+    for(let x=0;x<W;x++){
+      const fx = Math.min(w-1.001, Math.max(0, (x+.5)*w/W - .5)), x0 = fx|0, tx = fx - x0, p = y0*w + x0;
+      up[y*W+x] = (fin[p]*(1-tx) + fin[p+1]*tx)*(1-ty) + (fin[p+w]*(1-tx) + fin[p+w+1]*tx)*ty;
+    }
+  }
+  const I = new Float32Array(N0);
+  for(let p=0;p<N0;p++) I[p] = (.299*data[p*4] + .587*data[p*4+1] + .114*data[p*4+2]) / 255;
+  const r = Math.max(3, Math.round(Math.max(W, H) / 170)), eps = 4e-4;
+  const box = src => {
+    const W1 = W+1, ii = new Float64Array(W1*(H+1));
+    for(let y=0;y<H;y++){ let row = 0; for(let x=0;x<W;x++){ row += src[y*W+x]; ii[(y+1)*W1 + x+1] = ii[y*W1 + x+1] + row; } }
+    const out = new Float32Array(N0);
+    for(let y=0;y<H;y++){ const y0 = Math.max(0, y-r), y1 = Math.min(H-1, y+r);
+      for(let x=0;x<W;x++){ const x0 = Math.max(0, x-r), x1 = Math.min(W-1, x+r);
+        out[y*W+x] = (ii[(y1+1)*W1 + x1+1] - ii[y0*W1 + x1+1] - ii[(y1+1)*W1 + x0] + ii[y0*W1 + x0]) / ((x1-x0+1)*(y1-y0+1)); } }
+    return out;
+  };
+  const mI = box(I), mP = box(up), II = new Float32Array(N0), IP = new Float32Array(N0);
+  for(let p=0;p<N0;p++){ II[p] = I[p]*I[p]; IP[p] = I[p]*up[p]; }
+  const mII = box(II), mIP = box(IP), a = new Float32Array(N0), b = new Float32Array(N0);
+  for(let p=0;p<N0;p++){ const v = mII[p] - mI[p]*mI[p], cv = mIP[p] - mI[p]*mP[p]; a[p] = cv / (v + eps); b[p] = mP[p] - a[p]*mI[p]; }
+  const ma = box(a), mb = box(b), out = new Uint8Array(N0);
+  for(let p=0;p<N0;p++){
+    let v = ma[p]*I[p] + mb[p]; v = (v - .5) * 2.4 + .5;
+    out[p] = v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v*255);
+  }
+  return out;
+}
+
+function autoMask(){
+  const w = st.orig.width, h = st.orig.height;
+  const d = st.orig.getContext("2d").getImageData(0, 0, w, h).data;
+  const m = grabMask(d, w, h);
+  if(!m) throw new Error("détourage automatique non concluant");
+  return m;
+}
+
 /* ---- Méthode IA : modèle BiRefNet_lite dans le navigateur ---- */
 let aiLib = null;
 function aiProgress(p){
   if(!p || p.status !== "progress" || typeof p.progress !== "number") return;
   const b = $("#rmBtn"); if(!b || !fx.busy || st.method !== "ai") return;
-  setBtn(b, "Téléchargement de l’IA… " + Math.round(p.progress) + " %", "loader"); b.querySelector("svg").classList.add("spin");
+  setBtn(b, p.progress >= 99 ? "Préparation de l’IA… (peut être long)" : "Téléchargement de l’IA… " + Math.round(p.progress) + " %", "loader"); b.querySelector("svg").classList.add("spin");
 }
 async function loadAI(forceCpu){
   if(aiLib && (!forceCpu || !aiLib.gpu)) return aiLib;
@@ -1434,9 +1643,10 @@ function finishCut(m, noAnim){
 
 /* ---- Commandes ---- */
 const METHOD_INFO = {
-  ai: "Détourage précis par intelligence artificielle, même sur un fond chargé. Au premier usage, le modèle se télécharge une fois (connexion internet nécessaire), puis il reste sur votre téléphone.",
+  auto: "Détourage intelligent, instantané et sans téléchargement. Fonctionne sur la plupart des photos de produits, même sur un sol ou une table. Pour les bords, utilisez « Retoucher les bords ».",
+  ai: "Modèle d’intelligence artificielle très précis mais lourd (plus de 100 Mo à télécharger la première fois, et lent sur téléphone). À réserver aux cas difficiles.",
   pro: "Qualité professionnelle, calculée sur notre serveur. Nécessite une connexion internet.",
-  fast: "Instantané, sans téléchargement. Réservé aux fonds simples et unis ; sinon, choisissez Précis (IA)."
+  fast: "Instantané. Uniquement pour un fond simple et uni (mur, drap, papier blanc)."
 };
 function setMethod(m){
   st.method = m; $("#methodInfo").textContent = METHOD_INFO[m];
@@ -1445,7 +1655,7 @@ function setMethod(m){
 document.querySelectorAll("#methods .chip").forEach(c => c.onclick = () => setMethod(c.dataset.m));
 // l’IA a fait planter la page la dernière fois : on revient au mode rapide
 try{ if(localStorage.getItem("pe_ai_run") === "1"){ localStorage.removeItem("pe_ai_run"); localStorage.setItem("pe_ai_bad", "1"); setTimeout(() => toast("L’IA a fait planter la page : mode rapide conservé."), 600); } }catch(e){}
-{ let bad = false; try{ bad = localStorage.getItem("pe_ai_bad") === "1"; }catch(e){} setMethod(bad ? "fast" : "ai"); }
+{ let bad = false; try{ bad = localStorage.getItem("pe_ai_bad") === "1"; }catch(e){} setMethod("auto"); }
 
 if(CONFIG.apiUrl){
   const pb = document.createElement("button"); pb.className = "chip"; pb.dataset.m = "pro";
@@ -1468,12 +1678,16 @@ $("#rmBtn").onclick = async () => {
         console.error(err); toast((err && err.user ? err.user : "Le serveur n’a pas répondu.") + " Mode rapide utilisé.");
         await sleep(30); m = fastMask(); usedFast = true;
       }
+    } else if(st.method === "auto"){
+      await sleep(60);
+      try{ m = autoMask(); usedFast = false; }
+      catch(err){ console.error(err); toast("Détourage automatique non concluant : méthode fond uni utilisée."); await sleep(30); m = fastMask(); usedFast = true; }
     } else if(st.method === "ai"){
       try{ localStorage.setItem("pe_ai_run", "1"); }catch(e){}
-      try{ m = await aiMask(); try{ localStorage.setItem("pc_ai_ok","1"); }catch(e){} }
+      try{ m = await Promise.race([aiMask(), new Promise((_, rej) => setTimeout(() => rej(new Error("délai dépassé")), 90000))]); try{ localStorage.setItem("pc_ai_ok","1"); }catch(e){} }
       catch(err){
-        console.error(err); toast("L’IA n’a pas donné un résultat fiable. Mode rapide utilisé.");
-        await sleep(30); m = fastMask(); usedFast = true;
+        console.error(err); toast("L’IA est trop lente ou a échoué : détourage automatique utilisé.");
+        await sleep(30); try{ m = autoMask(); usedFast = false; }catch(e2){ m = fastMask(); usedFast = true; }
       }
     } else { await sleep(450); m = fastMask(); }
     fx.busy = false;
@@ -1981,7 +2195,7 @@ function makeZip(files){
   end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true); end.setUint32(12, cds, true); end.setUint32(16, off, true);
   return new Blob([...parts, ...cd, new Uint8Array(end.buffer)], { type:"application/zip" });
 }
-const batch = { files:[], method:(function(){ try{ return localStorage.getItem("pe_ai_bad") === "1" ? "fast" : "ai"; }catch(e){ return "ai"; } })(), results:[], urls:[] };
+const batch = { files:[], method:"auto", results:[], urls:[] };
 if(CONFIG.apiUrl){
   batch.method = "pro";
   const row = $("#bMethods"), pb = document.createElement("button"); pb.className = "chip on"; pb.dataset.m = "pro";
@@ -2013,7 +2227,7 @@ async function processOne(file, style, method){
   let src;
   try{
     st.orig = c; let m;
-    try{ m = method === "pro" ? await apiMask() : method === "ai" ? await aiMask() : fastMask(); }catch(e){ m = fastMask(); }
+    try{ m = method === "pro" ? await apiMask() : method === "ai" ? await aiMask() : method === "auto" ? autoMask() : fastMask(); }catch(e){ m = fastMask(); }
     cleanMask(m, c.width, c.height, .05); st.mask = m;
     src = buildCut() ? { orig:c, cut:st.cut, removed:true, v:0, cache:{} } : { orig:c, cut:null, removed:false, v:0, cache:{} };
   } finally { Object.assign(st, saved); bumpSrc(); }
