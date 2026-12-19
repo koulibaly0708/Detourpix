@@ -1444,6 +1444,73 @@ function grabMask(data, W, H){
       if(!touch && n < lim) for(const p of cc) fin[p] = 1;
     }
   }
+  // 7b. ombre portée : pixels sombres de la couleur du sol, collés au bord de l'objet, retirés par propagation
+  {
+    let area0 = 0; for(let p=0;p<N;p++) area0 += fin[p];
+    const D = Math.max(3, Math.round(.10 * Math.sqrt(area0))), dist = new Int32Array(N).fill(-1); let qh = 0, qt = 0; const qq = new Int32Array(N);
+    for(let p=0;p<N;p++) if(fin[p]){ dist[p] = 0; qq[qt++] = p; }
+    while(qh < qt){ const p = qq[qh++]; if(dist[p] >= D) continue; const x = p % w;
+      const nb = []; if(x > 0) nb.push(p-1); if(x < w-1) nb.push(p+1); if(p >= w) nb.push(p-w); if(p < N-w) nb.push(p+w);
+      for(const q of nb) if(dist[q] < 0){ dist[q] = dist[p]+1; qq[qt++] = q; } }
+    const ringL = []; for(let p=0;p<N;p++) if(!fin[p] && dist[p] > 0) ringL.push([.299*C[p*3] + .587*C[p*3+1] + .114*C[p*3+2], p]);
+    if(ringL.length > 40){
+      ringL.sort((a, b) => b[0] - a[0]);
+      const top = ringL.slice(0, Math.max(20, ringL.length >> 1)); let fr = 0, fg2 = 0, fb = 0;
+      for(const [, p] of top){ fr += C[p*3]; fg2 += C[p*3+1]; fb += C[p*3+2]; }
+      fr /= top.length; fg2 /= top.length; fb /= top.length;
+      const hsv = (r, g, b) => { const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; let hh = 0;
+        if(d > 0){ if(mx === r) hh = ((g-b)/d + 6) % 6; else if(mx === g) hh = (b-r)/d + 2; else hh = (r-g)/d + 4; hh *= 60; }
+        return [hh, mx ? d/mx : 0, mx/255]; };
+      const f = hsv(fr, fg2, fb);
+      if(f[0] >= 12 && f[0] <= 70 && f[1] >= .02){
+        const like = p => { const v = hsv(C[p*3], C[p*3+1], C[p*3+2]); let dh = Math.abs(v[0] - f[0]); if(dh > 180) dh = 360 - dh;
+          return v[2] < f[2]*.8 && v[2] > .06 && dh <= 24 && v[1] >= .12 && v[1] <= .65; };
+        let sp = 0; const peel = new Uint8Array(N);
+        for(let p=0;p<N;p++){ if(!fin[p]) continue; const x = p % w, y = (p / w)|0;
+          const edge = (x > 0 && !fin[p-1]) || (x < w-1 && !fin[p+1]) || (y > 0 && !fin[p-w]) || (y < h-1 && !fin[p+w]);
+          if(edge && like(p)){ peel[p] = 1; stack[sp++] = p; } }
+        while(sp){ const p = stack[--sp], x = p % w;
+          const nb = []; if(x > 0) nb.push(p-1); if(x < w-1) nb.push(p+1); if(p >= w) nb.push(p-w); if(p < N-w) nb.push(p+w);
+          for(const q of nb) if(fin[q] && !peel[q] && like(q)){ peel[q] = 1; stack[sp++] = q; } }
+        let np = 0; for(let p=0;p<N;p++) if(peel[p]) np++;
+        if(np < area0 * .25){ for(let p=0;p<N;p++) if(peel[p]) fin[p] = 0; const k2 = keepSeed(fin); fin.set(k2); }
+      }
+    }
+  }
+  // 7c. complétion convexe peu profonde : récupère un couvercle / un haut clair proche du fond (encoche ouverte vers l'extérieur uniquement)
+  {
+    const pts = [];
+    for(let y=0;y<h;y++){ let x0 = -1, x1 = -1; for(let x=0;x<w;x++) if(fin[y*w+x]){ if(x0 < 0) x0 = x; x1 = x; } if(x0 >= 0){ pts.push([x0, y]); pts.push([x1, y]); } }
+    if(pts.length > 6){
+      pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const cr = (o, a, b) => (a[0]-o[0])*(b[1]-o[1]) - (a[1]-o[1])*(b[0]-o[0]);
+      const lo = []; for(const p of pts){ while(lo.length >= 2 && cr(lo[lo.length-2], lo[lo.length-1], p) <= 0) lo.pop(); lo.push(p); }
+      const up2 = []; for(let i=pts.length-1;i>=0;i--){ const p = pts[i]; while(up2.length >= 2 && cr(up2[up2.length-2], up2[up2.length-1], p) <= 0) up2.pop(); up2.push(p); }
+      lo.pop(); up2.pop(); const hull = lo.concat(up2), hn = hull.length;
+      let area1 = 0; for(let p=0;p<N;p++) area1 += fin[p];
+      const dmax = Math.max(2, Math.round(.09 * Math.sqrt(area1)));
+      const inH = new Uint8Array(N);
+      for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+        let ok2 = true; for(let i=0;i<hn;i++){ const a = hull[i], b = hull[(i+1)%hn]; if((b[0]-a[0])*(y-a[1]) - (b[1]-a[1])*(x-a[0]) < -0.5){ ok2 = false; break; } }
+        inH[y*w+x] = ok2 ? 1 : 0;
+      }
+      // distance au masque (couche par couche), limitée à dmax
+      const dd = new Int32Array(N).fill(-1); let qh = 0, qt = 0; const qq = new Int32Array(N);
+      for(let p=0;p<N;p++) if(fin[p]){ dd[p] = 0; qq[qt++] = p; }
+      while(qh < qt){ const p = qq[qh++]; if(dd[p] >= dmax) continue; const x = p % w;
+        const nb = []; if(x > 0) nb.push(p-1); if(x < w-1) nb.push(p+1); if(p >= w) nb.push(p-w); if(p < N-w) nb.push(p+w);
+        for(const q of nb) if(dd[q] < 0){ dd[q] = dd[p]+1; qq[qt++] = q; } }
+      // on ne garde que les poches ouvertes vers l'extérieur : composantes de (enveloppe - masque) qui touchent le bord de l'enveloppe
+      const cand = new Uint8Array(N); for(let p=0;p<N;p++) cand[p] = inH[p] && !fin[p] ? 1 : 0;
+      const open = new Uint8Array(N); let sp = 0;
+      const onEdge = p => { const x = p % w, y = (p / w)|0; return (x > 0 && !inH[p-1]) || (x < w-1 && !inH[p+1]) || (y > 0 && !inH[p-w]) || (y < h-1 && !inH[p+w]) || x === 0 || y === 0 || x === w-1 || y === h-1; };
+      for(let p=0;p<N;p++) if(cand[p] && onEdge(p)){ open[p] = 1; stack[sp++] = p; }
+      while(sp){ const p = stack[--sp], x = p % w;
+        const nb = []; if(x > 0) nb.push(p-1); if(x < w-1) nb.push(p+1); if(p >= w) nb.push(p-w); if(p < N-w) nb.push(p+w);
+        for(const q of nb) if(cand[q] && !open[q]){ open[q] = 1; stack[sp++] = q; } }
+      for(let p=0;p<N;p++) if(open[p] && dd[p] > 0 && dd[p] <= dmax) fin[p] = 1;
+    }
+  }
   let fgN = 0; for(let p=0;p<N;p++) fgN += fin[p];
   if(fgN < N*.01 || fgN > N*.92) return null;
   // 8. retour à la taille réelle + affinage des bords (filtre guidé sur l'image d'origine)
