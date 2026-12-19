@@ -308,8 +308,8 @@ html[data-theme="festif"] .ba{box-shadow:0 20px 50px -12px rgba(6,58,158,.45),0 
     <section class="pane on" data-pane="cut" style="padding:0">
       <label class="t" style="margin-top:0">Méthode de détourage</label>
       <div class="row" id="methods">
-        <button class="chip on" data-m="fast"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg> Rapide</button>
-        <button class="chip" data-m="ai"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> IA (gourmande)</button>
+        <button class="chip on" data-m="ai"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> Précis (IA)</button>
+        <button class="chip" data-m="fast"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg> Rapide (fond uni)</button>
       </div>
       <p class="info" id="methodInfo" style="margin:8px 0 10px"></p>
       <button class="btn block" id="rmBtn"><svg class="ic" aria-hidden="true"><use href="#i-wand"/></svg> Retirer le fond</button>
@@ -552,8 +552,8 @@ html[data-theme="festif"] .ba{box-shadow:0 20px 50px -12px rgba(6,58,158,.45),0 
     <select id="bStyle"></select>
     <label class="t">Détourage</label>
     <div class="row" id="bMethods">
-      <button class="chip on" data-m="fast"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg> Rapide (fond uni)</button>
-      <button class="chip" data-m="ai"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> IA (plus lent)</button>
+      <button class="chip on" data-m="ai"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg> Précis (IA)</button>
+      <button class="chip" data-m="fast"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg> Rapide (fond uni)</button>
     </div>
     <button class="btn block" id="bGo" style="margin-top:14px" disabled><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg> Traiter les photos</button>
     <div id="bProg" class="prog hide"><div id="bBar"></div></div>
@@ -1280,6 +1280,11 @@ function fastMask(tolMul, depth){
 
 /* ---- Méthode IA : modèle BiRefNet_lite dans le navigateur ---- */
 let aiLib = null;
+function aiProgress(p){
+  if(!p || p.status !== "progress" || typeof p.progress !== "number") return;
+  const b = $("#rmBtn"); if(!b || !fx.busy || st.method !== "ai") return;
+  setBtn(b, "Téléchargement de l’IA… " + Math.round(p.progress) + " %", "loader"); b.querySelector("svg").classList.add("spin");
+}
 async function loadAI(forceCpu){
   if(aiLib && (!forceCpu || !aiLib.gpu)) return aiLib;
   aiLib = null;
@@ -1288,14 +1293,14 @@ async function loadAI(forceCpu){
   let model = null, gpu = false, name = CONFIG.aiModel;
   try{ gpu = !forceCpu && !!(navigator.gpu && await navigator.gpu.requestAdapter()); }catch(e){}
   if(gpu){
-    try{ model = await T.AutoModel.from_pretrained(CONFIG.aiModel, {device:"webgpu", dtype:"fp16"}); }
+    try{ model = await T.AutoModel.from_pretrained(CONFIG.aiModel, {device:"webgpu", dtype:"fp16", progress_callback:aiProgress}); }
     catch(e){ console.warn("WebGPU indisponible, essai CPU", e); model = null; gpu = false; }
   }
   if(!model){
     // téléphone sans WebGPU : version 512 px (bien moins gourmande en mémoire), calcul dans un worker pour ne pas figer la page
     try{ T.env.backends.onnx.wasm.proxy = true; }catch(e){}
     name = CONFIG.aiModelSmall;
-    model = await T.AutoModel.from_pretrained(name, {dtype:"fp32"});
+    model = await T.AutoModel.from_pretrained(name, {dtype:"fp32", progress_callback:aiProgress});
   }
   const processor = await T.AutoProcessor.from_pretrained(name);
   aiLib = {T, model, processor, gpu};
@@ -1429,18 +1434,18 @@ function finishCut(m, noAnim){
 
 /* ---- Commandes ---- */
 const METHOD_INFO = {
-  ai: "Plus précis sur un fond chargé, mais très gourmand : peut être lent ou faire planter la page sur un petit téléphone.",
+  ai: "Détourage précis par intelligence artificielle, même sur un fond chargé. Au premier usage, le modèle se télécharge une fois (connexion internet nécessaire), puis il reste sur votre téléphone.",
   pro: "Qualité professionnelle, calculée sur notre serveur. Nécessite une connexion internet.",
-  fast: "Instantané, sans téléchargement. Idéal sur un fond simple ; sinon, finissez avec « Retoucher les bords »."
+  fast: "Instantané, sans téléchargement. Réservé aux fonds simples et unis ; sinon, choisissez Précis (IA)."
 };
 function setMethod(m){
   st.method = m; $("#methodInfo").textContent = METHOD_INFO[m];
   document.querySelectorAll("#methods .chip").forEach(c => c.classList.toggle("on", c.dataset.m === m));
 }
 document.querySelectorAll("#methods .chip").forEach(c => c.onclick = () => setMethod(c.dataset.m));
-setMethod("fast");
 // l’IA a fait planter la page la dernière fois : on revient au mode rapide
 try{ if(localStorage.getItem("pe_ai_run") === "1"){ localStorage.removeItem("pe_ai_run"); localStorage.setItem("pe_ai_bad", "1"); setTimeout(() => toast("L’IA a fait planter la page : mode rapide conservé."), 600); } }catch(e){}
+{ let bad = false; try{ bad = localStorage.getItem("pe_ai_bad") === "1"; }catch(e){} setMethod(bad ? "fast" : "ai"); }
 
 if(CONFIG.apiUrl){
   const pb = document.createElement("button"); pb.className = "chip"; pb.dataset.m = "pro";
@@ -1976,7 +1981,7 @@ function makeZip(files){
   end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true); end.setUint32(12, cds, true); end.setUint32(16, off, true);
   return new Blob([...parts, ...cd, new Uint8Array(end.buffer)], { type:"application/zip" });
 }
-const batch = { files:[], method:"fast", results:[], urls:[] };
+const batch = { files:[], method:(function(){ try{ return localStorage.getItem("pe_ai_bad") === "1" ? "fast" : "ai"; }catch(e){ return "ai"; } })(), results:[], urls:[] };
 if(CONFIG.apiUrl){
   batch.method = "pro";
   const row = $("#bMethods"), pb = document.createElement("button"); pb.className = "chip on"; pb.dataset.m = "pro";
